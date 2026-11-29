@@ -1157,13 +1157,16 @@ TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
         max_context_len = std::max(max_context_len, static_cast<size_t>(s.past_len + s.num_tokens));
     }
     const bool prefer_fallback = max_tokens * max_tokens * max_context_len <= 64 * 1024;
-    // The fallback kernel takes neither sinks nor a bias table: those cases leave the GQA path when SMALL_Q is not chosen
+    // The fallback kernel takes neither sinks nor a bias table: those cases take SMALL_Q from 1536 keys per query (within
+    // the sliding window) and leave the GQA path otherwise
     const bool fallback_supported = !p.has_sink_input && !p.per_token_sinks && p.bias_table_extent == 0;
+    const size_t keys = p.sliding_window_size > 0 ? std::min(max_context_len, static_cast<size_t>(p.sliding_window_size) + max_tokens - 1) : max_context_len;
+    const bool small_q_chosen = fallback_supported ? !prefer_fallback : keys >= 1536 && max_tokens * max_tokens * keys > 64 * 1024;
     const std::string small_q_kernel = "pa_small_q_opt", fallback_kernel = "_gqa_multi_tokens_fallback";
     auto pa_inst = result.network->get_primitive("paged_attention");
     ASSERT_NE(pa_inst, nullptr);
     const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
-    if (expect_dpas && !prefer_fallback) {
+    if (expect_dpas && small_q_chosen) {
         ASSERT_NE(entries.find(small_q_kernel), std::string::npos) << "Expected " << small_q_kernel << ", executed: " << entries;
     } else if (fallback_supported) {
         ASSERT_NE(entries.find(fallback_kernel), std::string::npos) << "Expected " << fallback_kernel << ", executed: " << entries;
@@ -1342,11 +1345,13 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 1024, true),
     with_bias_table(make_gqa_multi_tokens_params({{7, 3000}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1024, true),
     with_bias_table(make_gqa_multi_tokens_params({{16, 1500}}, 24, 8, 128), 1024, true),
-    with_bias_table(make_gqa_multi_tokens_params({{16, 252}}, 24, 8, 128), 1024, true),  // across the 256-token partition boundary
-    with_bias_table(make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {16, 1500}}, 24, 8, 128), 1024, true),
-    with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128), 1024, true), 1024),
+    with_bias_table(make_gqa_multi_tokens_params({{16, 2040}}, 24, 8, 128), 1024, true),  // across a 256-token partition boundary
+    with_bias_table(make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {16, 1600}}, 24, 8, 128), 1024, true),
+    with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128), 1024, true), 2048),
     with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 1024, true),
-                        1024),
+                        2048),
+    // a window of 1024 keys is below the 1536 keys from which SMALL_Q beats micro SDPA
+    with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128), 1024, true), 1024),
     // a short table over a long context: most tiles are beyond it and skip the bias
     with_bias_table(make_gqa_multi_tokens_params({{8, 5000}}, 24, 8, 128), 64, true),
     // table without sinks, per-token sinks without a table, and sinks per head with and without a table
@@ -1354,14 +1359,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128), 0, true),
     with_head_sinks(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128)),
     with_head_sinks(make_gqa_multi_tokens_params({{8, 2000}}, 64, 8, 64)),
-    with_head_sinks(make_gqa_multi_tokens_params({{16, 1200}, {3, 300}}, 32, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)),
+    with_head_sinks(make_gqa_multi_tokens_params({{16, 1700}, {3, 300}}, 32, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)),
     with_head_sinks(with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128), 1024, false)),
-    with_head_sinks(with_bias_table(make_gqa_multi_tokens_params({{16, 1200}}, 64, 8, 64), 256, false)),
+    with_head_sinks(with_bias_table(make_gqa_multi_tokens_params({{16, 1700}}, 64, 8, 64), 256, false)),
     // group sizes 2, 4 and 8
     with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 16, 8, 128), 1024, true),
     with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 32, 8, 128), 1024, true),
-    with_bias_table(make_gqa_multi_tokens_params({{8, 1500}}, 16, 2, 64), 1024, true),
-    // short context with sinks and a table: neither GQA kernel (micro SDPA or the multi-token kernel)
+    with_bias_table(make_gqa_multi_tokens_params({{8, 1600}}, 16, 2, 64), 1024, true),
+    // fewer than 1536 keys with sinks and a table: neither GQA kernel (micro SDPA or the multi-token kernel)
     with_bias_table(make_gqa_multi_tokens_params({{8, 300}}, 24, 8, 128), 1024, true),
     with_head_sinks(make_gqa_multi_tokens_params({{8, 300}}, 32, 8, 128)),
 

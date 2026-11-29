@@ -262,9 +262,21 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
         return GQAMultiTokensKernel::FALLBACK;
     }
 
-    // Without the fallback kernel (sinks or a bias table), short contexts stay on micro SDPA or the multi-token kernel
-    if (forced != GQAMultiTokensKernel::SMALL_Q && prefer_gqa_multi_tokens_fallback_kernel(max_subsequence_len, get_max_context_len(params))) {
-        return fallback_supported ? GQAMultiTokensKernel::FALLBACK : GQAMultiTokensKernel::NONE;
+    if (forced != GQAMultiTokensKernel::SMALL_Q) {
+        const size_t context_len = get_max_context_len(params);
+        if (fallback_supported) {
+            if (prefer_gqa_multi_tokens_fallback_kernel(max_subsequence_len, context_len)) {
+                return GQAMultiTokensKernel::FALLBACK;
+            }
+        } else {
+            // Without the fallback kernel (sinks or a bias table) the alternative is micro SDPA, which is faster up to
+            // about 1.5K keys per query (Xe2, 4 to 16 tokens). A sliding window bounds the keys whatever the context.
+            const auto window = params.typed_desc<paged_attention>()->sliding_window;
+            const size_t keys = window > 0 ? std::min(context_len, window + max_subsequence_len - 1) : context_len;
+            if (keys < 1536 || prefer_gqa_multi_tokens_fallback_kernel(max_subsequence_len, keys)) {
+                return GQAMultiTokensKernel::NONE;
+            }
+        }
     }
 
     const auto subgroups_num = ceil_div(max_subsequence_len, get_gqa_multi_tokens_per_sg(params));
