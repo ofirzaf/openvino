@@ -194,27 +194,25 @@ inline bool prefer_gqa_multi_tokens_fallback_kernel(size_t max_tokens, size_t ma
     return max_tokens * max_tokens * max_context_len <= 64 * 1024;
 }
 
-// GQA multi-token path of paged_attention_opt.cl; the sink and scores output code there assumes one head per work-item
+// GQA multi-token path of paged_attention_opt.cl; it has no bias table, and its sink and scores output code assumes one
+// head per work-item
 inline bool supports_gqa_multi_tokens_fallback_kernel(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<paged_attention>();
     const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
     return kv_group_size > 1 && !desc->has_sink_input && !desc->has_scores_output() && !desc->has_bias_table();
 }
 
+// pa_small_q_opt.cl; it also takes sinks (per head or per token) and the relative bias table
 inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& params) {
-    if (!supports_gqa_multi_tokens_fallback_kernel(params)) {
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
+    if (kv_group_size < 2 || kv_group_size > gqa_multi_tokens_rows_per_sg || desc->has_scores_output()) {
         return false;
     }
 
     const auto& info = params.get_device_info();
     // SIMD16 DPAS
     if (!info.supports_immad || info.arch < gpu_arch::xe_hpc) {
-        return false;
-    }
-
-    const auto desc = params.typed_desc<paged_attention>();
-    const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
-    if (kv_group_size > gqa_multi_tokens_rows_per_sg) {
         return false;
     }
 
@@ -237,7 +235,12 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
 
 // Speculative decoding validation step: MIXED stage where every subsequence has only a few new query tokens
 inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_params& params, const PagedAttentionStage& stage) {
-    if (stage != PagedAttentionStage::MIXED || !supports_gqa_multi_tokens_fallback_kernel(params)) {
+    if (stage != PagedAttentionStage::MIXED) {
+        return GQAMultiTokensKernel::NONE;
+    }
+    const bool fallback_supported = supports_gqa_multi_tokens_fallback_kernel(params);
+    const bool small_q_supported = supports_gqa_multi_tokens_dpas_kernel(params);
+    if (!fallback_supported && !small_q_supported) {
         return GQAMultiTokensKernel::NONE;
     }
 
@@ -248,16 +251,20 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
     }
 
     const auto forced = get_forced_gqa_multi_tokens_kernel();
-    if (forced == GQAMultiTokensKernel::NONE || forced == GQAMultiTokensKernel::FALLBACK) {
-        return *forced;
+    if (forced == GQAMultiTokensKernel::NONE) {
+        return GQAMultiTokensKernel::NONE;
     }
-
-    if (!supports_gqa_multi_tokens_dpas_kernel(params)) {
+    if (forced == GQAMultiTokensKernel::FALLBACK && fallback_supported) {
         return GQAMultiTokensKernel::FALLBACK;
     }
 
+    if (!small_q_supported) {
+        return GQAMultiTokensKernel::FALLBACK;
+    }
+
+    // Without the fallback kernel (sinks or a bias table), short contexts stay on micro SDPA or the multi-token kernel
     if (forced != GQAMultiTokensKernel::SMALL_Q && prefer_gqa_multi_tokens_fallback_kernel(max_subsequence_len, get_max_context_len(params))) {
-        return GQAMultiTokensKernel::FALLBACK;
+        return fallback_supported ? GQAMultiTokensKernel::FALLBACK : GQAMultiTokensKernel::NONE;
     }
 
     const auto subgroups_num = ceil_div(max_subsequence_len, get_gqa_multi_tokens_per_sg(params));

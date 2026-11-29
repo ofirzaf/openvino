@@ -372,6 +372,68 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_sink_v2_effect, paged_attention_s
     paged_attention_test_params{ {{64, 0}}, 8, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false },
 }));
 
+// A case with a bias table or sinks must be able to fail. A kernel that read the table or the sinks at a wrong place
+// would produce one of the outputs below; each must be far from the GPU output (which matched the right reference).
+// `key_cache_mem`: the GPU key cache, for references of a compressed cache.
+static void expect_bias_table_and_sinks_used(PagedAttentionManager& pam,
+                                             const std::vector<ov::float16>& output,
+                                             float min_distance,
+                                             const cldnn::memory::ptr& key_cache_mem = nullptr) {
+    const auto distance_to_reference = [&]() {
+        const auto reference = std::get<0>(PagedAttentionReference(pam).get_reference(key_cache_mem));
+        float distance = 0.0f;
+        for (size_t i = 0; i < output.size(); i++) {
+            distance = std::max(distance, std::abs(static_cast<float>(output[i]) - static_cast<float>(reference[i])));
+        }
+        return distance;
+    };
+    const size_t num_heads = static_cast<size_t>(pam.num_heads);
+    if (pam.bias_table_extent > 0) {
+        const auto table = pam.bias_table;
+        const size_t extent = static_cast<size_t>(pam.bias_table_extent);
+
+        std::fill(pam.bias_table.begin(), pam.bias_table.end(), ov::float16(0.0f));
+        EXPECT_GT(distance_to_reference(), min_distance) << "no table";
+
+        for (size_t i = 0; i < table.size(); i++) {  // distance off by one
+            pam.bias_table[i] = table[i - i % extent + (i % extent + 1) % extent];
+        }
+        EXPECT_GT(distance_to_reference(), min_distance) << "distance off by one";
+
+        for (size_t i = 0; i < table.size(); i++) {  // row of the next head
+            pam.bias_table[i] = table[(i + extent) % table.size()];
+        }
+        EXPECT_GT(distance_to_reference(), min_distance) << "table row of another head";
+
+        if (table.size() > num_heads * extent) {  // row of the next token
+            for (size_t i = 0; i < table.size(); i++) {
+                pam.bias_table[i] = table[(i + num_heads * extent) % table.size()];
+            }
+            EXPECT_GT(distance_to_reference(), min_distance) << "table row of another token";
+        }
+        pam.bias_table = table;
+    }
+    if (!pam.sinks.empty()) {
+        const auto sinks = pam.sinks;
+
+        std::fill(pam.sinks.begin(), pam.sinks.end(), ov::float16(-30.0f));
+        EXPECT_GT(distance_to_reference(), min_distance) << "no sinks";
+
+        for (size_t i = 0; i < sinks.size(); i++) {  // sink of the next head
+            pam.sinks[i] = sinks[(i + 1) % sinks.size()];
+        }
+        EXPECT_GT(distance_to_reference(), min_distance) << "sink of another head";
+
+        if (sinks.size() > num_heads) {  // sink of the next token
+            for (size_t i = 0; i < sinks.size(); i++) {
+                pam.sinks[i] = sinks[(i + num_heads) % sinks.size()];
+            }
+            EXPECT_GT(distance_to_reference(), min_distance) << "sink of another token";
+        }
+        pam.sinks = sinks;
+    }
+}
+
 // Relative position bias table (input 11 as [tokens, heads, extent]) and per-token sinks ([tokens, heads, 1, 1]),
 // checked against a host reference. Each case runs with micro SDPA on and off, so the prefill and mixed calls go
 // through sdpa_micro.cl and through the sdpa_opt.cl fallback (both of its softmax variants).
@@ -385,64 +447,7 @@ TEST_P(paged_attention_bias_table_test, matches_host_reference) {
     if (HasFatalFailure()) {
         return;
     }
-
-    // The case must be able to fail. A kernel that read the table or the sinks at a wrong place would produce one
-    // of the outputs below; each must be far from the GPU output (which matched the right reference above).
-    const auto output = get_output_data();
-    const auto distance_to_reference = [&]() {
-        const auto reference = std::get<0>(PagedAttentionReference(*pam).get_reference());
-        float distance = 0.0f;
-        for (size_t i = 0; i < output.size(); i++) {
-            distance = std::max(distance, std::abs(static_cast<float>(output[i]) - static_cast<float>(reference[i])));
-        }
-        return distance;
-    };
-    const size_t num_heads = static_cast<size_t>(p.num_heads);
-    const float min_distance = 10 * tolerance;
-    if (p.bias_table_extent > 0) {
-        const auto table = pam->bias_table;
-        const size_t extent = static_cast<size_t>(p.bias_table_extent);
-
-        std::fill(pam->bias_table.begin(), pam->bias_table.end(), ov::float16(0.0f));
-        EXPECT_GT(distance_to_reference(), min_distance) << "no table";
-
-        for (size_t i = 0; i < table.size(); i++) {  // distance off by one
-            pam->bias_table[i] = table[i - i % extent + (i % extent + 1) % extent];
-        }
-        EXPECT_GT(distance_to_reference(), min_distance) << "distance off by one";
-
-        for (size_t i = 0; i < table.size(); i++) {  // row of the next head
-            pam->bias_table[i] = table[(i + extent) % table.size()];
-        }
-        EXPECT_GT(distance_to_reference(), min_distance) << "table row of another head";
-
-        if (table.size() > num_heads * extent) {  // row of the next token
-            for (size_t i = 0; i < table.size(); i++) {
-                pam->bias_table[i] = table[(i + num_heads * extent) % table.size()];
-            }
-            EXPECT_GT(distance_to_reference(), min_distance) << "table row of another token";
-        }
-        pam->bias_table = table;
-    }
-    if (p.per_token_sinks) {
-        const auto sinks = pam->sinks;
-
-        std::fill(pam->sinks.begin(), pam->sinks.end(), ov::float16(-30.0f));
-        EXPECT_GT(distance_to_reference(), min_distance) << "no sinks";
-
-        for (size_t i = 0; i < sinks.size(); i++) {  // sink of the next head
-            pam->sinks[i] = sinks[(i + 1) % sinks.size()];
-        }
-        EXPECT_GT(distance_to_reference(), min_distance) << "sink of another head";
-
-        if (sinks.size() > num_heads) {  // sink of the next token
-            for (size_t i = 0; i < sinks.size(); i++) {
-                pam->sinks[i] = sinks[(i + num_heads) % sinks.size()];
-            }
-            EXPECT_GT(distance_to_reference(), min_distance) << "sink of another token";
-        }
-        pam->sinks = sinks;
-    }
+    expect_bias_table_and_sinks_used(*pam, get_output_data(), 10 * tolerance);
 }
 
 static std::vector<paged_attention_test_params> make_bias_table_params() {
@@ -1152,13 +1157,26 @@ TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
         max_context_len = std::max(max_context_len, static_cast<size_t>(s.past_len + s.num_tokens));
     }
     const bool prefer_fallback = max_tokens * max_tokens * max_context_len <= 64 * 1024;
-    const std::string expected_kernel = expect_dpas && !prefer_fallback ? "pa_small_q_opt" : "_gqa_multi_tokens_fallback";
+    // The fallback kernel takes neither sinks nor a bias table: those cases leave the GQA path when SMALL_Q is not chosen
+    const bool fallback_supported = !p.has_sink_input && !p.per_token_sinks && p.bias_table_extent == 0;
+    const std::string small_q_kernel = "pa_small_q_opt", fallback_kernel = "_gqa_multi_tokens_fallback";
     auto pa_inst = result.network->get_primitive("paged_attention");
     ASSERT_NE(pa_inst, nullptr);
     const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
-    ASSERT_NE(entries.find(expected_kernel), std::string::npos) << "Expected " << expected_kernel << ", executed: " << entries;
+    if (expect_dpas && !prefer_fallback) {
+        ASSERT_NE(entries.find(small_q_kernel), std::string::npos) << "Expected " << small_q_kernel << ", executed: " << entries;
+    } else if (fallback_supported) {
+        ASSERT_NE(entries.find(fallback_kernel), std::string::npos) << "Expected " << fallback_kernel << ", executed: " << entries;
+    } else {
+        ASSERT_EQ(entries.find(small_q_kernel), std::string::npos) << "Expected no GQA multi-token kernel, executed: " << entries;
+        ASSERT_EQ(entries.find(fallback_kernel), std::string::npos) << "Expected no GQA multi-token kernel, executed: " << entries;
+    }
 
     check_accuracy_with_poisoned_memory(result, p);
+    if (!HasFatalFailure() && !p.kv_cache_compression && (p.bias_table_extent > 0 || p.per_token_sinks || p.has_sink_input)) {
+        cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> output(result.outputs.at("output_data").get_memory(), tests::get_test_stream());
+        expect_bias_table_and_sinks_used(pam, std::vector<ov::float16>(output.begin(), output.end()), 10 * tolerance);
+    }
 }
 
 // f16 means an uncompressed KV cache; i8 and u4 enable compression with the given key quantization mode
@@ -1193,6 +1211,29 @@ static paged_attention_test_params with_qq_bias(paged_attention_test_params p, Q
 
 static paged_attention_test_params with_token_type_ids(paged_attention_test_params p, std::vector<int> token_type_ids) {
     p.token_type_ids = std::move(token_type_ids);
+    return p;
+}
+
+// Relative bias table of `extent` distances and/or per-token sinks, with values from PagedAttentionManager::init_relative_bias
+static paged_attention_test_params with_bias_table(paged_attention_test_params p, int extent, bool per_token_sinks) {
+    p.bias_table_extent = extent;
+    p.per_token_sinks = per_token_sinks;
+    return p;
+}
+
+// A sink per head, about as large as the rest of the softmax denominator (scores are close to 0, so about the number of
+// keys): above it for every second head, below it for the others
+static paged_attention_test_params with_head_sinks(paged_attention_test_params p) {
+    int max_context_len = 1;
+    for (const auto& s : p.subsequences) {
+        max_context_len = std::max(max_context_len, s.past_len + s.num_tokens);
+    }
+    std::vector<ov::float16> sinks(p.num_heads);
+    for (int h = 0; h < p.num_heads; h++) {
+        sinks[h] = ov::float16(std::log(static_cast<float>(max_context_len)) + (h % 2 == 0 ? 1.5f : -1.5f));
+    }
+    p.has_sink_input = true;
+    p.sink_values = std::move(sinks);
     return p;
 }
 
@@ -1291,6 +1332,33 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     make_gqa_multi_tokens_params({{16, 600}}, 12, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{8, 1500}}, 28, 4, 128),
     make_gqa_multi_tokens_params({{5, 2700}}, 14, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+
+    // Relative bias table and sinks in pa_small_q_opt.cl. Inkling-2: 24 heads over 8 KV heads, a table of 1024
+    // distances and per-token sinks on every layer, sliding window layers of 1024.
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{7, 3000}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{16, 1500}}, 24, 8, 128), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{16, 252}}, 24, 8, 128), 1024, true),  // across the 256-token partition boundary
+    with_bias_table(make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {16, 1500}}, 24, 8, 128), 1024, true),
+    with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128), 1024, true), 1024),
+    with_sliding_window(with_bias_table(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1024, true),
+                        1024),
+    // a short table over a long context: most tiles are beyond it and skip the bias
+    with_bias_table(make_gqa_multi_tokens_params({{8, 5000}}, 24, 8, 128), 64, true),
+    // table without sinks, per-token sinks without a table, and sinks per head
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128), 12, false),
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128), 0, true),
+    with_head_sinks(make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128)),
+    with_head_sinks(make_gqa_multi_tokens_params({{8, 2000}}, 64, 8, 64)),
+    with_head_sinks(make_gqa_multi_tokens_params({{16, 1200}, {3, 300}}, 32, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)),
+    // group sizes 2, 4 and 8
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 16, 8, 128), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{8, 2000}}, 32, 8, 128), 1024, true),
+    with_bias_table(make_gqa_multi_tokens_params({{8, 1500}}, 16, 2, 64), 1024, true),
+    // short context with sinks and a table: neither GQA kernel (micro SDPA or the multi-token kernel)
+    with_bias_table(make_gqa_multi_tokens_params({{8, 300}}, 24, 8, 128), 1024, true),
+    with_head_sinks(make_gqa_multi_tokens_params({{8, 300}}, 32, 8, 128)),
 
     // Last KV block partially filled (context % 16 != 0) in single and multiple partitions, per cache format
     make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128),

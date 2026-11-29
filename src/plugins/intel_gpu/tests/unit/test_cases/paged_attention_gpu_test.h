@@ -1180,7 +1180,7 @@ struct PagedAttentionReference {
                 }
             }
 
-            if (pam.bias_table_extent > 0 || pam.per_token_sinks) {
+            if (pam.bias_table_extent > 0 || !pam.sinks.empty()) {
                 const auto host_ref = run_host_reference(pam.query_data[i], key_data, pam.value_data[i], subsequence_desc.num_tokens, kv_seq_len, pam.subsequence_begins[i]);
                 ref_data_output.insert(ref_data_output.end(), host_ref.begin(), host_ref.end());
                 continue;

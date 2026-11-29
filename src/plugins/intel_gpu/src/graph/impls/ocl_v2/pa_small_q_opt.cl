@@ -11,8 +11,8 @@
 
 #include "include/batch_headers/common.cl"
 
-#if HAS_SINK_INPUT || PAGED_ATTENTION_SCORES_OUTPUT
-    #error "pa_small_q_opt.cl: sink input and scores output are not supported"
+#if PAGED_ATTENTION_SCORES_OUTPUT
+    #error "pa_small_q_opt.cl: scores output is not supported"
 #endif
 
 #if K_HEAD_SIZE != V_HEAD_SIZE || K_HEAD_SIZE % 32 != 0
@@ -183,6 +183,11 @@ KERNEL(pa_small_q_opt)(
 #endif
 #if HAS_ALIBI
     const __global ALIBI_INPUT_TYPE* alibi_slopes,
+#elif HAS_BIAS_TABLE
+    const __global BIAS_TABLE_DATA_T* bias_table,
+#endif
+#if HAS_SINK_INPUT
+    const __global SINK_DATA_T* sink_ptr,
 #endif
 #if HAS_QQ_BIAS
     const __global QQ_BIAS_DATA_T* qq_bias,
@@ -270,6 +275,26 @@ KERNEL(pa_small_q_opt)(
     }
     float8 row_max = (float8)(-INFINITY);
     float8 row_sum = (float8)(0.0f);
+#if HAS_SINK_INPUT
+    // The sink is a logit without a value that joins the softmax once, in the first partition (as in paged_attention_opt.cl)
+    if (partition_idx == 0) {
+        float sink_max[ROWS];
+        float sink_sum[ROWS];
+        unroll_for (uint m = 0; m < ROWS; m++) {
+            const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+            const uint head = head_begin + m % KV_HEADS_GROUP_SIZE;
+            const bool row_used = m < USED_ROWS && token_off < query_count;
+#if SINK_PER_TOKEN
+            sink_max[m] = row_used ? convert_float(sink_ptr[(query_begin + token_off) * HEADS_NUM + head]) : -INFINITY;
+#else
+            sink_max[m] = row_used ? convert_float(sink_ptr[head]) : -INFINITY;
+#endif
+            sink_sum[m] = row_used ? 1.0f : 0.0f;
+        }
+        row_max = vload8(0, sink_max);
+        row_sum = vload8(0, sink_sum);
+    }
+#endif
 
     // Keys of each row: [key_begin, key_end). key_end is the causal length, or for a type-1 token the end of its run of
     // type-1 tokens (the same length the finalization stage uses). A sliding window moves key_begin up; for a type-1
@@ -341,6 +366,10 @@ KERNEL(pa_small_q_opt)(
 
         // Lane owns key token key_pos; the key range differs per row
         const uint key_pos = key_start + sglid;
+#if HAS_BIAS_TABLE
+        // Tiles farther than the table from every query of the subsequence get no bias
+        const bool bias_tile = past_len + 1 < key_start + BLOCK + BIAS_TABLE_EXTENT;
+#endif
         float scores[ROWS];
         vstore8(s, 0, scores);
         unroll_for (uint m = 0; m < ROWS; m++) {
@@ -360,6 +389,15 @@ KERNEL(pa_small_q_opt)(
 #if HAS_ALIBI
             // ALiBi uses the causal distance, also for type-1 tokens
             scores[m] += convert_float(alibi_slopes[head_begin + m % KV_HEADS_GROUP_SIZE]) * ((int)key_pos - (int)(past_len + token_off));
+#elif HAS_BIAS_TABLE
+            // Relative position bias: BIAS_TABLE_EXTENT values per query token and head, indexed by the backward distance
+            // to the key, and none from BIAS_TABLE_EXTENT on. Keys after the query (type-1 runs) wrap around to a large
+            // unsigned distance and get none, as in paged_attention_opt.cl.
+            if (bias_tile && valid) {
+                const uint bias_distance = past_len + token_off - key_pos;
+                if (bias_distance < BIAS_TABLE_EXTENT)
+                    scores[m] += convert_float(bias_table[((query_begin + token_off) * HEADS_NUM + head_begin + m % KV_HEADS_GROUP_SIZE) * BIAS_TABLE_EXTENT + bias_distance]);
+            }
 #endif
             if (!valid)
                 scores[m] = -INFINITY;
