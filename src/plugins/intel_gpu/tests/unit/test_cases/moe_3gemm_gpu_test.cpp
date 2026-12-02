@@ -2557,3 +2557,217 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            std::make_tuple(size_t{128}, size_t{1000}, true),    // dynamic tokens
                                            std::make_tuple(size_t{1000}, size_t{128}, false),   // mlp_down N = hidden_size
                                            std::make_tuple(size_t{1000}, size_t{128}, true)));  // dynamic tokens
+
+struct MoeMultiTokenVerifyParams {
+    size_t seq_len;
+    size_t group_size;
+    bool is_u4;
+    bool has_shared_expert;
+    bool is_caching_test;
+};
+
+class moe_3gemm_multi_token_grouped_verify : public ::testing::TestWithParam<MoeMultiTokenVerifyParams> {};
+
+TEST_P(moe_3gemm_multi_token_grouped_verify, dispatch_and_accuracy_with_overlap) {
+    const auto& param = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    Moe3GemmConfig config;
+    config.batch_size = 1;
+    config.seq_len = param.seq_len;
+    config.hidden_size = 256;
+    config.inter_size = 256;
+    config.num_experts = 16;
+    config.top_k = 4;
+    config.group_size = param.group_size;
+    config.is_u4 = param.is_u4;
+    config.has_shared_expert = param.has_shared_expert;
+    Moe3GemmReference ref(config, rg);
+
+    auto hidden_states = rg.generate_random_1d<ov::float16>(config.seq_len * config.hidden_size, -1.0f, 1.0f, 1000);
+    // High expert overlap across tokens (triplets of tokens share top-k experts) to exercise multi-token verification.
+    std::vector<ov::float16> routing_weights(config.seq_len * config.num_experts, ov::float16(-2.0f));
+    for (size_t t = 0; t < config.seq_len; ++t) {
+        for (size_t k = 0; k < config.top_k; ++k) {
+            const size_t e = ((t / 3) * 2 + k) % config.num_experts;
+            routing_weights[t * config.num_experts + e] = ov::float16(2.0f + 0.2f * static_cast<float>(config.top_k - k));
+        }
+    }
+
+    auto create_weight_tensor = [&](const std::vector<uint8_t>& values, int64_t b, int64_t f, int64_t y, int64_t x) {
+        auto dt = config.is_u4 ? data_types::u4 : data_types::u8;
+        auto mem = engine.allocate_memory({dt, format::bfyx, {b, f, y, x}});
+        set_values(mem, values);
+        get_test_stream().finish();
+        return mem;
+    };
+    auto make_scale = [&](const std::vector<ov::float16>& v, int64_t E, int64_t ofm, int64_t G) {
+        auto fmt = G > 1 ? format::byfx : format::bfyx;
+        auto shape = G > 1 ? ov::PartialShape{E, ofm, G, 1} : ov::PartialShape{E, ofm, 1};
+        auto mem = engine.allocate_memory(layout{shape, data_types::f16, fmt});
+        set_values(mem, v);
+        get_test_stream().finish();
+        return mem;
+    };
+    auto make_zp = [&](const std::vector<uint8_t>& v, int64_t E, int64_t ofm, int64_t G) {
+        auto dt = config.is_u4 ? data_types::u4 : data_types::u8;
+        auto fmt = G > 1 ? format::byfx : format::bfyx;
+        auto shape = G > 1 ? ov::PartialShape{E, ofm, G, 1} : ov::PartialShape{E, ofm, 1};
+        auto mem = engine.allocate_memory(layout{shape, dt, fmt});
+        set_values(mem, v);
+        get_test_stream().finish();
+        return mem;
+    };
+
+    auto gen_scaled = [&](size_t count, float div) {
+        auto d = rg.generate_random_1d<float>(count, -1.0f, 1.0f, 1000);
+        for (auto& v : d) {
+            v /= div;
+        }
+        return d;
+    };
+
+    auto w0_raw = gen_scaled(config.num_experts * config.hidden_size * config.inter_size, 7.0f);
+    auto w1_raw = gen_scaled(config.num_experts * config.hidden_size * config.inter_size, 11.0f);
+    auto w2_raw = gen_scaled(config.num_experts * config.inter_size * config.hidden_size, 7.0f);
+    auto [w0_q, w0_s, w0_z] = ref.quantize(w0_raw, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    auto [w1_q, w1_s, w1_z] = ref.quantize(w1_raw, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    auto [w2_q, w2_s, w2_z] = ref.quantize(w2_raw, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    auto w0_qdq = ref.dequantize(w0_q, w0_s, w0_z, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    auto w1_qdq = ref.dequantize(w1_q, w1_s, w1_z, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    auto w2_qdq = ref.dequantize(w2_q, w2_s, w2_z, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+
+    const size_t g_gu = config.hidden_size / config.group_size;
+    const size_t g_dn = config.inter_size / config.group_size;
+    const int64_t seq = static_cast<int64_t>(config.seq_len);
+    const int64_t h = static_cast<int64_t>(config.hidden_size);
+    const int64_t n_exp = static_cast<int64_t>(config.num_experts);
+    auto hidden_mem = engine.allocate_memory(layout{ov::PartialShape{1, seq, h}, data_types::f16, format::bfyx});
+    set_values(hidden_mem, hidden_states);
+    auto route_mem = engine.allocate_memory(layout{ov::PartialShape{1, seq, n_exp}, data_types::f16, format::bfyx});
+    set_values(route_mem, routing_weights);
+    get_test_stream().finish();
+
+    topology topo;
+    topo.add(input_layout("hidden_states", hidden_mem->get_layout()));
+    topo.add(input_layout("routing_weights", route_mem->get_layout()));
+    topo.add(data("w0_weight", create_weight_tensor(ref.pack(w0_q), config.num_experts, config.inter_size, config.group_size, g_gu)));
+    topo.add(data("w0_scale", make_scale(w0_s, config.num_experts, config.inter_size, g_gu)));
+    topo.add(data("w0_zp", make_zp(ref.pack(w0_z), config.num_experts, config.inter_size, g_gu)));
+    topo.add(data("w1_weight", create_weight_tensor(ref.pack(w1_q), config.num_experts, config.inter_size, config.group_size, g_gu)));
+    topo.add(data("w1_scale", make_scale(w1_s, config.num_experts, config.inter_size, g_gu)));
+    topo.add(data("w1_zp", make_zp(ref.pack(w1_z), config.num_experts, config.inter_size, g_gu)));
+    topo.add(data("w2_weight", create_weight_tensor(ref.pack(w2_q), config.num_experts, config.hidden_size, config.group_size, g_dn)));
+    topo.add(data("w2_scale", make_scale(w2_s, config.num_experts, config.hidden_size, g_dn)));
+    topo.add(data("w2_zp", make_zp(ref.pack(w2_z), config.num_experts, config.hidden_size, g_dn)));
+
+    std::vector<input_info> moe_inputs{input_info("hidden_states"),
+                                       input_info("router", 0),
+                                       input_info("router", 1),
+                                       input_info("w0_weight"),
+                                       input_info("w0_scale"),
+                                       input_info("w0_zp"),
+                                       input_info("w1_weight"),
+                                       input_info("w1_scale"),
+                                       input_info("w1_zp"),
+                                       input_info("w2_weight"),
+                                       input_info("w2_scale"),
+                                       input_info("w2_zp")};
+
+    std::vector<float> sg_qdq, su_qdq, sd_qdq, s_scalar;
+    if (param.has_shared_expert) {
+        auto sg_raw = gen_scaled(config.hidden_size * config.inter_size, 7.0f);
+        auto su_raw = gen_scaled(config.hidden_size * config.inter_size, 11.0f);
+        auto sd_raw = gen_scaled(config.inter_size * config.hidden_size, 7.0f);
+        auto [sg_q, sg_s, sg_z] = ref.quantize(sg_raw, 1, config.hidden_size, config.inter_size, config.group_size);
+        auto [su_q, su_s, su_z] = ref.quantize(su_raw, 1, config.hidden_size, config.inter_size, config.group_size);
+        auto [sd_q, sd_s, sd_z] = ref.quantize(sd_raw, 1, config.inter_size, config.hidden_size, config.group_size);
+        sg_qdq = ref.dequantize(sg_q, sg_s, sg_z, 1, config.hidden_size, config.inter_size, config.group_size);
+        su_qdq = ref.dequantize(su_q, su_s, su_z, 1, config.hidden_size, config.inter_size, config.group_size);
+        sd_qdq = ref.dequantize(sd_q, sd_s, sd_z, 1, config.inter_size, config.hidden_size, config.group_size);
+
+        auto s_scalar_f16 = rg.generate_random_1d<ov::float16>(config.hidden_size, -0.1f, 0.1f, 1000);
+        s_scalar.assign(s_scalar_f16.begin(), s_scalar_f16.end());
+
+        topo.add(data("sg_weight", create_weight_tensor(ref.pack(sg_q), 1, config.inter_size, config.group_size, g_gu)));
+        topo.add(data("sg_scale", make_scale(sg_s, 1, config.inter_size, g_gu)));
+        topo.add(data("sg_zp", make_zp(ref.pack(sg_z), 1, config.inter_size, g_gu)));
+        topo.add(data("su_weight", create_weight_tensor(ref.pack(su_q), 1, config.inter_size, config.group_size, g_gu)));
+        topo.add(data("su_scale", make_scale(su_s, 1, config.inter_size, g_gu)));
+        topo.add(data("su_zp", make_zp(ref.pack(su_z), 1, config.inter_size, g_gu)));
+        topo.add(data("sd_weight", create_weight_tensor(ref.pack(sd_q), 1, config.hidden_size, config.group_size, g_dn)));
+        topo.add(data("sd_scale", make_scale(sd_s, 1, config.hidden_size, g_dn)));
+        topo.add(data("sd_zp", make_zp(ref.pack(sd_z), 1, config.hidden_size, g_dn)));
+        auto sc_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, static_cast<int64_t>(config.hidden_size)}});
+        set_values(sc_mem, s_scalar_f16);
+        get_test_stream().finish();
+        topo.add(data("s_scalar", sc_mem));
+        const std::vector<input_info> shared_inputs{input_info("sg_weight"),
+                                                    input_info("sg_scale"),
+                                                    input_info("sg_zp"),
+                                                    input_info("su_weight"),
+                                                    input_info("su_scale"),
+                                                    input_info("su_zp"),
+                                                    input_info("sd_weight"),
+                                                    input_info("sd_scale"),
+                                                    input_info("sd_zp"),
+                                                    input_info("s_scalar")};
+        moe_inputs.insert(moe_inputs.end(), shared_inputs.begin(), shared_inputs.end());
+    }
+
+    MoERouterFused::Config router_config;
+    router_config.num_expert = config.num_experts;
+    router_config.top_k = config.top_k;
+    router_config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
+    topo.add(moe_router_fused("router", {input_info("routing_weights")}, router_config));
+
+    cldnn::MOECompressed::Config moe_config;
+    moe_config.hidden_size = config.hidden_size;
+    moe_config.inter_size = config.inter_size;
+    moe_config.num_expert = config.num_experts;
+    moe_config.top_k = config.top_k;
+    moe_config.group_size = config.group_size;
+    moe_config.out_type = data_types::f16;
+    moe_config.has_zp = true;
+    moe_config.num_shared_expert = param.has_shared_expert ? 1 : 0;
+    topo.add(moe_3gemm_fused_compressed("moe", moe_inputs, moe_config));
+
+    auto net_config = get_test_default_config(engine);
+    net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, net_config, get_test_stream_ptr(), param.is_caching_test);
+    net->set_input_data("hidden_states", hidden_mem);
+    net->set_input_data("routing_weights", route_mem);
+    auto out_mem = net->execute().at("moe").get_memory();
+
+    const auto moe_inst = net->get_primitive("moe");
+    const auto executed = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+    const bool expect_gemv = param.seq_len <= 4;
+    const bool expect_gpu_mask = param.seq_len >= 5 && param.seq_len <= 16;
+    ASSERT_EQ(executed.find("moe_3gemm_swiglu_mlp_gate_up") != std::string::npos, expect_gemv) << executed;
+    ASSERT_EQ(executed.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << executed;
+
+    auto ref_output = ref.run_reference_softmax(hidden_states, routing_weights, w0_qdq, w1_qdq, w2_qdq, sg_qdq, su_qdq, sd_qdq, s_scalar);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    float ref_max = 0.0f;
+    for (const auto& v : ref_output) {
+        ref_max = std::max(ref_max, std::abs(static_cast<float>(v)));
+    }
+    const float tol = 0.005f * ref_max + 0.01f;
+    for (size_t i = 0; i < ref_output.size(); ++i) {
+        ASSERT_NEAR(static_cast<float>(out_ptr[i]), static_cast<float>(ref_output[i]), tol) << "i = " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         moe_3gemm_multi_token_grouped_verify,
+                         ::testing::Values(MoeMultiTokenVerifyParams{1, 128, true, false, false},
+                                           MoeMultiTokenVerifyParams{4, 64, true, true, false},
+                                           MoeMultiTokenVerifyParams{5, 64, true, false, false},
+                                           MoeMultiTokenVerifyParams{8, 64, true, true, false},
+                                           MoeMultiTokenVerifyParams{16, 128, true, true, false},
+                                           MoeMultiTokenVerifyParams{8, 128, false, true, true},
+                                           MoeMultiTokenVerifyParams{33, 128, true, true, false}));
